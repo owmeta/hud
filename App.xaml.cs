@@ -27,6 +27,7 @@ namespace Owmeta
         private LoginWindow? _loginWindow;
         private System.Windows.Controls.MenuItem? _accountMenuItem;
         private bool _monitoringStarted;
+        private bool _exiting;
         private Mutex? _mutex;
         private bool _mutexOwned;
         private const string MutexName = "Global\\OWMETA_HUD_INSTANCE";
@@ -225,10 +226,10 @@ namespace Owmeta
             }
 
             var window = new LoginWindow(_keycloakAuth!, ApiBaseUrl, notice) { ShowActivated = activate };
+            // Still subscribed after Closed: a sign in started before the window was closed signs in
             window.SignedIn += OnSignedIn;
             window.Closed += (_, _) =>
             {
-                window.SignedIn -= OnSignedIn;
                 if (_loginWindow == window) _loginWindow = null;
                 RefreshAccountMenuItem();
             };
@@ -237,13 +238,16 @@ namespace Owmeta
             RefreshAccountMenuItem();
         }
 
-        // The login window closes itself right after raising SignedIn
         private void OnSignedIn(KeycloakConnectOutput tokens)
         {
+            // A sign in that completes while the HUD exits would reach disposed services
+            if (_exiting) return;
             _sessions!.SignIn(tokens);
             _apiService!.ResetForNewSession();
             RefreshAccountMenuItem();
             StartServices();
+            // The window that signed in closes itself; this closes one opened again after it was closed
+            _loginWindow?.Close();
 
             if (!AppSettings.Instance.WelcomeShown)
             {
@@ -336,6 +340,9 @@ namespace Owmeta
             {
                 _ = _sessions!.SignOut();
                 _apiService!.ResetForNewSession();
+                // The next person at this PC should not find the previous account in the window
+                AppSettings.Instance.LastEmail = null;
+                AppSettings.Instance.Save();
                 UpdateTrayTooltip(NotSignedInTooltip);
                 ShowNotification("OWMETA HUD", "Signed out.");
                 RefreshAccountMenuItem();
@@ -352,6 +359,8 @@ namespace Owmeta
             Logger.Log("Session ended by the login server, asking for a new sign in");
             Dispatcher.BeginInvoke(() =>
             {
+                // Signed in again before this ran: the notice is out of date
+                if (_apiService?.SignedIn == true) return;
                 UpdateTrayTooltip(NotSignedInTooltip);
                 ShowNotification("OWMETA HUD", "Your session ended. Sign in again from the tray icon.");
                 RefreshAccountMenuItem();
@@ -369,6 +378,7 @@ namespace Owmeta
 
         private void CloseSessionObjects()
         {
+            _exiting = true;
             if (_sessions != null)
             {
                 _sessions.SessionExpired -= OnSessionExpired;

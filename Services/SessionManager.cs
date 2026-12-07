@@ -13,6 +13,9 @@ namespace Owmeta.Services
         // The access token is renewed this long before it expires
         private static readonly TimeSpan RenewAhead = TimeSpan.FromMinutes(2);
         private static readonly TimeSpan CheckEvery = TimeSpan.FromMinutes(1);
+        // A login server that hangs costs each try its full timeout: while the token is still valid,
+        // the next try waits this long after a failure
+        private static readonly TimeSpan RetryAfterFailure = TimeSpan.FromSeconds(30);
 
         private readonly KeycloakAuth auth;
         private readonly SessionStore store;
@@ -27,6 +30,7 @@ namespace Owmeta.Services
         private StoredSession? session;
         private Timer? timer;
         private bool expiredFired;
+        private DateTime? lastRenewFailure;
         private volatile bool disposed;
 
         /// <summary>The login server ended the session: the user has to sign in again.</summary>
@@ -53,6 +57,7 @@ namespace Owmeta.Services
             {
                 session = saved;
                 expiredFired = false;
+                lastRenewFailure = null;
             }
             StartTimer();
             return true;
@@ -80,6 +85,7 @@ namespace Owmeta.Services
                 {
                     refreshToken = session?.RefreshToken;
                     session = null;
+                    lastRenewFailure = null;
                 }
                 store.Clear();
             }
@@ -88,7 +94,7 @@ namespace Owmeta.Services
             {
                 try
                 {
-                    await auth.Revoke(refreshToken);
+                    await auth.EndSession(refreshToken);
                 }
                 catch (AuthException ex)
                 {
@@ -107,9 +113,17 @@ namespace Owmeta.Services
             StoredSession? current;
             lock (sync) current = session;
             if (current == null) throw new SignedOutException();
-            if (utcNow() + RenewAhead < current.AccessExpiresAtUtc) return current.AccessToken;
+            var now = utcNow();
+            if (now + RenewAhead < current.AccessExpiresAtUtc) return current.AccessToken;
 
-            return await Renew(current.AccessToken, mustBeNew: utcNow() >= current.AccessExpiresAtUtc);
+            var expired = now >= current.AccessExpiresAtUtc;
+            if (!expired && FailedRecently(now)) return current.AccessToken;
+            return await Renew(current.AccessToken, mustBeNew: expired);
+        }
+
+        private bool FailedRecently(DateTime now)
+        {
+            lock (sync) return lastRenewFailure is { } failure && now - failure < RetryAfterFailure;
         }
 
         /// <summary>The API refused this token: gets another one, or says why there is none.</summary>
@@ -117,7 +131,15 @@ namespace Owmeta.Services
 
         private async Task<string> Renew(string staleToken, bool mustBeNew)
         {
-            await refreshGate.WaitAsync();
+            // A token that is still valid does not wait behind a renewal already on its way
+            if (!mustBeNew)
+            {
+                if (!await refreshGate.WaitAsync(0)) return staleToken;
+            }
+            else
+            {
+                await refreshGate.WaitAsync();
+            }
             try
             {
                 StoredSession? current;
@@ -125,6 +147,8 @@ namespace Owmeta.Services
                 if (current == null) throw new UnauthorizedException("Session expired - please login again");
                 // Another caller renewed it while this one waited
                 if (current.AccessToken != staleToken) return current.AccessToken;
+                // A caller queued behind a renewal that just failed does not try again at once
+                if (!mustBeNew && FailedRecently(utcNow())) return current.AccessToken;
 
                 KeycloakConnectOutput tokens;
                 try
@@ -145,6 +169,7 @@ namespace Owmeta.Services
                     lock (sync)
                     {
                         if (!ReferenceEquals(session, current)) return Superseded();
+                        lastRenewFailure = utcNow();
                     }
                     // The current token still has a little time left: use it
                     if (!mustBeNew) return current.AccessToken;
@@ -164,7 +189,11 @@ namespace Owmeta.Services
         {
             lock (writeLock)
             {
-                lock (sync) session = next;
+                lock (sync)
+                {
+                    session = next;
+                    lastRenewFailure = null;
+                }
                 Save(next);
             }
         }
@@ -178,6 +207,7 @@ namespace Owmeta.Services
                 {
                     if (!ReferenceEquals(session, expected)) return false;
                     session = next;
+                    lastRenewFailure = null;
                 }
                 Save(next);
                 return true;
@@ -197,6 +227,7 @@ namespace Owmeta.Services
                     fire = false;
                     if (!ReferenceEquals(session, expected)) return false;
                     session = null;
+                    lastRenewFailure = null;
                     fire = !expiredFired;
                     expiredFired = true;
                 }

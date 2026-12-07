@@ -12,6 +12,7 @@ internal static class AccountTests
         ClassifyTests();
         ParseTokensTests();
         ApiRefusalTests();
+        SessionGenerationTests();
 
         var root = Path.Combine(Path.GetTempPath(), "owmeta-account-tests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -47,6 +48,13 @@ internal static class AccountTests
             (HttpStatusCode.BadGateway, "<html><body>502 Bad Gateway</body></html>"),
             (HttpStatusCode.InternalServerError, invalidGrant),
             (HttpStatusCode.BadRequest, "{\"error\":\"invalid_client\"}"),
+            (HttpStatusCode.BadRequest, "{\"error\":{\"code\":502}}"),
+            (HttpStatusCode.BadRequest, "{\"error\":[\"invalid_grant\"],\"error_description\":{\"text\":\"Account disabled\"}}"),
+            (HttpStatusCode.Unauthorized, "[{\"error\":\"invalid_grant\"}]"),
+            (HttpStatusCode.BadRequest, "\"invalid_grant\""),
+            (HttpStatusCode.Unauthorized, ""),
+            (HttpStatusCode.BadRequest, "   "),
+            (HttpStatusCode.BadRequest, "{\"error\":\"invalid_grant\""),
         };
         foreach (var (status, body) in notSessionAnswers)
         {
@@ -56,7 +64,7 @@ internal static class AccountTests
                     $"a {(int)status} answer that is not about the session is not ServerError");
             }
         }
-        Console.WriteLine("PASS login server refusals: wrong credentials, not verified, disabled, session ended, and gateway or server errors never end a session");
+        Console.WriteLine("PASS login server refusals: wrong credentials, not verified, disabled, session ended, and gateway, server errors or odd bodies never end a session");
     }
 
     private static string Grant(string description) =>
@@ -88,6 +96,30 @@ internal static class AccountTests
         Expect(!ApiService.IsUnknownUser(unrelated), "an unrelated 500 is an unknown user");
         Expect(!ApiService.IsUnknownUser("{\"error\":\"ERR_SSO_INVALID_BEARER\"}"), "a token refusal is an unknown user");
         Console.WriteLine("PASS API answers: token refusals by name and by 401, unknown user, unrelated errors");
+    }
+
+    private static void SessionGenerationTests()
+    {
+        var generation = new SessionGeneration();
+        string? state = null;
+        var (first, read) = generation.Snapshot(() => state);
+        Expect(read == null, "the snapshot did not read the state");
+        generation.Check(first);
+        generation.WriteIfCurrent(first, () => state = "first user");
+        Expect(state == "first user", "a write for the current session was dropped");
+
+        generation.Advance(() => state = null);
+        ExpectThrows<SessionChangedException>(() => generation.Check(first), "a capture that outlived its session");
+        ExpectThrows<SessionChangedException>(() => generation.WriteIfCurrent(first, () => state = "late answer"), "a late answer");
+        Expect(state == null, "a late answer was written into the next session");
+
+        var (second, _) = generation.Snapshot(() => state);
+        Expect(second != first, "a new session kept the old generation");
+        generation.WriteIfCurrent(second, () => state = "second user");
+        Expect(state == "second user", "a write for the new session was dropped");
+        Expect(ScreenshotMonitoringService.DescribeError(new SessionChangedException()) == "Account changed · open the scoreboard again",
+            "a dropped capture is not described as such");
+        Console.WriteLine("PASS captures: an answer or a retry that outlives its session is dropped, the next session is untouched");
     }
 
     private static void SessionStoreTests(string root)
@@ -140,9 +172,20 @@ internal static class AccountTests
             Expect(File.Exists(legacyPath), "the old token file was deleted although it was held open");
         }
         Expect(store.Load()?.RefreshToken == "held-refresh", "the migrated session did not load back after a failed delete");
+        Expect(!File.Exists(legacyPath), "an old token file left behind was not deleted by a later load");
         store.Clear();
         Expect(!File.Exists(path) && !File.Exists(legacyPath), "Clear left a session file behind");
-        Console.WriteLine("PASS session store: round trip, encrypted on disk, corrupt file kept, old token file migrated even when it cannot be deleted, clear");
+
+        // The protected file cannot be written: its folder is taken by a plain file
+        var blocker = Path.Combine(root, "blocked");
+        File.WriteAllText(blocker, "");
+        var blockedLegacy = Path.Combine(root, "blocked-legacy.json");
+        File.WriteAllText(blockedLegacy, "{\"access_token\":\"stuck-access\",\"expires_in\":300,\"refresh_token\":\"stuck-refresh\"}");
+        var blockedStore = new SessionStore(Path.Combine(blocker, "session.bin"), blockedLegacy);
+        var stuck = blockedStore.Load();
+        Expect(stuck != null && stuck.RefreshToken == "stuck-refresh", "an old token file was lost because the protected file could not be written");
+        Expect(File.Exists(blockedLegacy), "the old token file was deleted although the protected copy was not written");
+        Console.WriteLine("PASS session store: round trip, encrypted on disk, corrupt file kept, old token file migrated even when it cannot be deleted or the protected file cannot be written, left behind file deleted later, clear");
     }
 
     private static void SessionManagerTests(string root)
@@ -237,27 +280,27 @@ internal static class AccountTests
         }
         Console.WriteLine("PASS session: concurrent renewals of one refused token call the login server once");
 
-        // Sign out: forgotten at once, refresh token revoked, a failing revoke does not throw
+        // Sign out: forgotten at once, session ended on the login server, a failure there does not throw
         using (var h = new Harness(root, start, new StoredSession("a1", "r1", expiry)))
         {
             var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            h.Auth.OnRevoke = async _ =>
+            h.Auth.OnEndSession = async _ =>
             {
                 await release.Task;
                 throw Unreachable();
             };
-            var revoking = h.Manager.SignOut();
+            var ending = h.Manager.SignOut();
             Expect(!h.Manager.SignedIn, "the session was kept after sign out");
             Expect(!File.Exists(h.Path), "the saved session was kept after sign out");
             ExpectThrows<SignedOutException>(() => h.Get(), "a token after sign out");
             release.SetResult();
-            Expect(revoking.Wait(TimeSpan.FromSeconds(10)), "the revoke did not finish");
-            Expect(h.Auth.RevokedTokens.SequenceEqual(new[] { "r1" }), "the refresh token was not revoked");
+            Expect(ending.Wait(TimeSpan.FromSeconds(10)), "ending the session on the login server did not finish");
+            Expect(h.Auth.EndedSessions.SequenceEqual(new[] { "r1" }), "the session of the refresh token was not ended");
             Expect(h.ExpiredCount == 0, "sign out raised SessionExpired");
             Expect(h.Manager.SignOut().Wait(TimeSpan.FromSeconds(10)), "signing out twice did not finish");
-            Expect(h.Auth.RevokedTokens.Count == 1, "signing out twice revoked twice");
+            Expect(h.Auth.EndedSessions.Count == 1, "signing out twice ended the session twice");
         }
-        Console.WriteLine("PASS session: sign out forgets at once, revokes the refresh token, and a failing revoke does not throw");
+        Console.WriteLine("PASS session: sign out forgets at once, ends this session on the login server, and a failure there does not throw");
 
         // A renewal in flight while the user signs out: its answer belongs to nobody
         using (var h = new Harness(root, start, new StoredSession("a1", "r1", expiry)))
@@ -306,12 +349,68 @@ internal static class AccountTests
         }
         Console.WriteLine("PASS session: a renewal refused or renewed after a new sign in leaves the new session alone");
 
+        // A hanging or failing login server inside the window: tried again only every 30 seconds while the token is valid
+        using (var h = new Harness(root, start, new StoredSession("a1", "r1", expiry)))
+        {
+            h.Auth.OnRefresh = _ => throw Unreachable();
+            var failedAt = expiry.AddSeconds(-110);
+            h.Clock.Now = failedAt;
+            Expect(h.Get() == "a1" && h.Auth.RefreshCalls == 1, "the first call inside the window did not try");
+            h.Clock.Now = failedAt.AddSeconds(10);
+            Expect(h.Get() == "a1" && h.Auth.RefreshCalls == 1, "a call 10 seconds after a failure tried again");
+            h.Clock.Now = failedAt.AddSeconds(29);
+            Expect(h.Get() == "a1" && h.Auth.RefreshCalls == 1, "a call 29 seconds after a failure tried again");
+
+            h.Auth.OnRefresh = _ => throw new AuthException(AuthFailure.ServerError, "The login server answered with an error (502).");
+            h.Clock.Now = failedAt.AddSeconds(31);
+            Expect(h.Get() == "a1" && h.Auth.RefreshCalls == 2, "a call 31 seconds after a failure did not try");
+            var serverErrorAt = h.Clock.Now;
+            h.Clock.Now = serverErrorAt.AddSeconds(5);
+            Expect(h.Get() == "a1" && h.Auth.RefreshCalls == 2, "a call 5 seconds after a server error tried again");
+
+            ExpectThrows<HttpRequestException>(() => h.Manager.RenewAccessToken("a1").GetAwaiter().GetResult(), "a refused token while the login server fails");
+            Expect(h.Auth.RefreshCalls == 3, "a token refused by the API was not renewed at once");
+
+            h.Clock.Now = expiry.AddSeconds(1);
+            ExpectThrows<HttpRequestException>(() => h.Get(), "an expired token right after a failure");
+            Expect(h.Auth.RefreshCalls == 4, "an expired token did not try right after a failure");
+            ExpectThrows<HttpRequestException>(() => h.Get(), "an expired token again");
+            Expect(h.Auth.RefreshCalls == 5, "an expired token did not try every time");
+            Expect(h.Manager.SignedIn && h.ExpiredCount == 0, "failures of the login server ended the session");
+
+            h.Manager.SignOut().Wait(TimeSpan.FromSeconds(10));
+            h.Clock.Now = start;
+            h.SignIn(Tokens("b1", "br1"));
+            h.Clock.Now = start.AddSeconds(300 - 60);
+            Expect(h.Get() == "b1" && h.Auth.RefreshCalls == 6, "a new session inherited the pause of the previous one");
+        }
+
+        // A capture with a valid token does not wait behind a renewal that hangs
+        using (var h = new Harness(root, start, new StoredSession("a1", "r1", expiry)))
+        {
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            h.Auth.OnRefresh = async _ =>
+            {
+                await release.Task;
+                throw Unreachable();
+            };
+            h.Clock.Now = expiry.AddSeconds(-60);
+            var hanging = Task.Run(() => h.Manager.GetAccessToken());
+            WaitUntil(() => h.Auth.RefreshCalls >= 1, "the login server was never asked");
+            var waiting = h.Manager.GetAccessToken();
+            Expect(waiting.Wait(TimeSpan.FromSeconds(5)) && waiting.Result == "a1", "a valid token waited behind a hanging renewal");
+            release.SetResult();
+            Expect(hanging.GetAwaiter().GetResult() == "a1", "the hanging renewal did not fall back on the valid token");
+            Expect(h.Auth.RefreshCalls == 1, "the login server was asked more than once");
+        }
+        Console.WriteLine("PASS session: a failing or hanging login server is tried again only after 30 seconds while the token is valid, and at once when it expired or was refused");
+
         // Restore: a saved session is picked up without the login server
         using (var h = new Harness(root, start, new StoredSession("a1", "r1", expiry)))
         {
             Expect(h.Manager.SignedIn, "the saved session was not restored");
             Expect(h.Get() == "a1", "the restored session did not give its token");
-            Expect(h.Auth.RefreshCalls == 0 && h.Auth.RevokedTokens.Count == 0, "restoring called the login server");
+            Expect(h.Auth.RefreshCalls == 0 && h.Auth.EndedSessions.Count == 0, "restoring called the login server");
         }
         using (var h = new Harness(root, start, saved: null))
         {
@@ -388,10 +487,10 @@ internal static class AccountTests
         private int refreshCalls;
         public Func<string, Task<KeycloakConnectOutput>> OnRefresh { get; set; } =
             _ => throw new Exception("Account: the login server was asked for a refresh");
-        public Func<string, Task> OnRevoke { get; set; } = _ => Task.CompletedTask;
+        public Func<string, Task> OnEndSession { get; set; } = _ => Task.CompletedTask;
         public int RefreshCalls => Volatile.Read(ref refreshCalls);
         public string? LastRefreshToken { get; private set; }
-        public List<string> RevokedTokens { get; } = new();
+        public List<string> EndedSessions { get; } = new();
 
         public FakeAuth() : base("http://127.0.0.1:9") { }
 
@@ -405,10 +504,10 @@ internal static class AccountTests
             return OnRefresh(refreshToken);
         }
 
-        public override Task Revoke(string refreshToken)
+        public override Task EndSession(string refreshToken)
         {
-            lock (RevokedTokens) RevokedTokens.Add(refreshToken);
-            return OnRevoke(refreshToken);
+            lock (EndedSessions) EndedSessions.Add(refreshToken);
+            return OnEndSession(refreshToken);
         }
     }
 

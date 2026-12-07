@@ -46,13 +46,13 @@ namespace Owmeta.Authentication
         private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
 
         private readonly string tokenEndpoint;
-        private readonly string revokeEndpoint;
+        private readonly string logoutEndpoint;
 
         public KeycloakAuth(string baseUrl = DefaultUrl)
         {
             var realmUrl = $"{baseUrl.TrimEnd('/')}/realms/{Realm}/protocol/openid-connect";
             tokenEndpoint = $"{realmUrl}/token";
-            revokeEndpoint = $"{realmUrl}/revoke";
+            logoutEndpoint = $"{realmUrl}/logout";
         }
 
         public virtual Task<KeycloakConnectOutput> Authenticate(string email, string password) =>
@@ -122,9 +122,12 @@ namespace Owmeta.Authentication
             string? error = null, description = null;
             try
             {
-                var json = JObject.Parse(body);
-                error = (string?)json["error"];
-                description = (string?)json["error_description"];
+                // Any other shape, such as a gateway's {"error":{"code":502}}, is not the login server speaking
+                if (!string.IsNullOrWhiteSpace(body) && JToken.Parse(body) is JObject json)
+                {
+                    error = StringField(json, "error");
+                    description = StringField(json, "error_description");
+                }
             }
             catch (JsonException)
             {
@@ -146,21 +149,24 @@ namespace Owmeta.Authentication
             return new AuthException(AuthFailure.ServerError, $"The login server answered with an error ({(int)status}).");
         }
 
+        private static string? StringField(JObject json, string name) =>
+            json.TryGetValue(name, out var value) && value.Type == JTokenType.String ? value.Value<string>() : null;
+
         /// <summary>
-        /// Ends the session on the login server. Revoking the refresh token is what does it: the access
-        /// token alone would leave the session open for whoever holds a copy of the saved login.
+        /// Ends the session this refresh token belongs to, and only that one. The revoke endpoint is not
+        /// used on purpose: given a refresh token it ends every session of the user for the client,
+        /// which the website shares, so the user would be signed out everywhere.
         /// </summary>
-        public virtual async Task Revoke(string refreshToken)
+        public virtual async Task EndSession(string refreshToken)
         {
             try
             {
-                using var request = new HttpRequestMessage(HttpMethod.Post, revokeEndpoint)
+                using var request = new HttpRequestMessage(HttpMethod.Post, logoutEndpoint)
                 {
                     Content = new FormUrlEncodedContent(new Dictionary<string, string>
                     {
                         {"client_id", ClientId},
-                        {"token", refreshToken},
-                        {"token_type_hint", "refresh_token"}
+                        {"refresh_token", refreshToken}
                     })
                 };
                 using var response = await Http.SendAsync(request);

@@ -39,8 +39,8 @@ namespace Owmeta.Services
         }
 
         /// <summary>
-        /// The saved session, or null when there is none that can be read. Nothing is deleted here:
-        /// a file that cannot be read right now may be readable at the next start.
+        /// The saved session, or null when there is none that can be read. The protected file is never
+        /// deleted here: a file that cannot be read right now may be readable at the next start.
         /// </summary>
         public StoredSession? Load()
         {
@@ -50,7 +50,10 @@ namespace Owmeta.Services
                 {
                     var json = Encoding.UTF8.GetString(ProtectedData.Unprotect(File.ReadAllBytes(path), Entropy, DataProtectionScope.CurrentUser));
                     var session = JsonConvert.DeserializeObject<StoredSession>(json);
-                    return string.IsNullOrEmpty(session?.RefreshToken) ? null : session;
+                    if (string.IsNullOrEmpty(session?.RefreshToken)) return null;
+                    // An old token file whose delete failed at migration still holds a plain text login
+                    if (legacyPath != null && File.Exists(legacyPath)) DeleteLegacy();
+                    return session;
                 }
                 return MigrateLegacy();
             }
@@ -70,19 +73,33 @@ namespace Owmeta.Services
             if (tokens == null) return null;
             // When the old access token was issued is not known: it counts as expired and gets refreshed
             var session = new StoredSession(tokens.access_token!, tokens.refresh_token!, DateTime.MinValue);
-            Save(session);
             try
             {
-                File.Delete(legacyPath);
+                Save(session);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+            {
+                // The old file stays as the only copy, and the session works for this run
+                Logger.Log($"Saved session could not be moved to the protected store: {ex.GetType().Name}");
+                return session;
+            }
+            if (DeleteLegacy()) Logger.Log("Saved session moved to the protected store");
+            return session;
+        }
+
+        private bool DeleteLegacy()
+        {
+            try
+            {
+                File.Delete(legacyPath!);
+                return true;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // The protected copy is written: the session works, only the old file stays behind
                 Logger.Log($"Old token file could not be deleted: {ex.GetType().Name}");
-                return session;
+                return false;
             }
-            Logger.Log("Saved session moved to the protected store");
-            return session;
         }
 
         public void Save(StoredSession session)
@@ -93,7 +110,12 @@ namespace Owmeta.Services
             var data = ProtectedData.Protect(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(session)), Entropy, DataProtectionScope.CurrentUser);
             // Written beside the file and moved over it, so a crash never leaves half a session
             var temporary = path + ".tmp";
-            File.WriteAllBytes(temporary, data);
+            using (var file = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                file.Write(data);
+                // On the disk before the move, or a power cut could leave an empty file in its place
+                file.Flush(flushToDisk: true);
+            }
             File.Move(temporary, path, overwrite: true);
         }
 

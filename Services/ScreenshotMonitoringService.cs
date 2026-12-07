@@ -560,6 +560,7 @@ namespace Owmeta.Services
             RecognitionUnavailableException { NativeRuntimeMissing: true } => "Recognition unavailable · install the Visual C++ x64 runtime",
             RecognitionUnavailableException => "Recognition unavailable · restart or reinstall the HUD",
             SignedOutException => "Not signed in · use the tray icon to sign in",
+            SessionChangedException => "Account changed · open the scoreboard again",
             UnauthorizedException => "Session expired · log in again",
             HttpRequestException or TaskCanceledException => "Server unreachable · try again",
             ApiException => "Analysis failed · try again",

@@ -20,10 +20,15 @@ namespace Owmeta
         private readonly KeycloakAuth auth;
         private readonly string apiBaseUrl;
         private bool busy;
+        private bool closed;
+        private bool initialFocusSet;
         // The address the last sign in was tried with, for the verification email
         private string attemptedEmail = "";
 
-        /// <summary>Raised once, with the tokens of a successful sign in. The window then closes.</summary>
+        /// <summary>
+        /// Raised once, with the tokens of a successful sign in. The window then closes. It is raised
+        /// also when the window was closed while the sign in was on its way: the user asked for it.
+        /// </summary>
         public event Action<KeycloakConnectOutput>? SignedIn;
 
         /// <param name="notice">Why the window is here, when it is not the first sign in.</param>
@@ -35,11 +40,25 @@ namespace Owmeta
 
             if (!string.IsNullOrEmpty(notice)) txtNotice.Text = notice;
             txtEmail.Text = AppSettings.Instance.LastEmail ?? "";
+            // Keyboard focus can activate the window, so a window shown without activation, during a
+            // game, waits for the user to bring it forward
             Loaded += (_, _) =>
             {
-                if (txtEmail.Text.Length == 0) txtEmail.Focus();
-                else txtPassword.Focus();
+                if (IsActive) SetInitialFocus();
             };
+            Activated += (_, _) =>
+            {
+                if (IsLoaded) SetInitialFocus();
+            };
+            Closed += (_, _) => closed = true;
+        }
+
+        private void SetInitialFocus()
+        {
+            if (initialFocusSet) return;
+            initialFocusSet = true;
+            if (txtEmail.Text.Length == 0) txtEmail.Focus();
+            else txtPassword.Focus();
         }
 
         private string Password => chkShowPassword.IsChecked == true ? txtPasswordUnmasked.Text : txtPassword.Password;
@@ -66,7 +85,7 @@ namespace Owmeta
                 AppSettings.Instance.Save();
                 ClearPassword();
                 SignedIn?.Invoke(tokens);
-                Close();
+                if (!closed) Close();
             }
             catch (AuthException ex)
             {
@@ -88,6 +107,12 @@ namespace Owmeta
                         ShowStatus("Signing in did not work this time. Try again in a moment.", error: true);
                         break;
                 }
+            }
+            catch (Exception ex)
+            {
+                // An async void handler: anything that escapes here would end the HUD
+                Logger.Log($"Sign in failed: {ex.GetType().Name}: {ex.Message}");
+                ShowStatus("Signing in did not work this time. Try again in a moment.", error: true);
             }
             finally
             {
@@ -118,6 +143,12 @@ namespace Owmeta
             {
                 Logger.Log($"Verification email not sent: {ex.Message}");
                 ShowStatus("The server could not be reached. Check your connection and try again.", error: true);
+            }
+            catch (Exception ex)
+            {
+                // An async void handler: anything that escapes here would end the HUD
+                Logger.Log($"Verification email not sent: {ex.GetType().Name}: {ex.Message}");
+                ShowStatus("Sending the email did not work this time. Try again in a moment.", error: true);
             }
             finally
             {

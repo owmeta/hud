@@ -15,6 +15,7 @@ namespace Owmeta.Services
         private readonly LocalRecognizer recognizer = new();
         private readonly SessionManager sessions;
         private bool _disposed;
+        private readonly SessionGeneration _session = new();
         // The API creates its record of the user the first time it is asked for the session
         private bool _userKnown;
         private MatchState? _lastMatchState;
@@ -38,11 +39,11 @@ namespace Owmeta.Services
         public bool SignedIn => _overrideToken != null || sessions.SignedIn;
 
         /// <summary>A new sign in starts from nothing: the previous user's match is not carried over.</summary>
-        public void ResetForNewSession()
+        public void ResetForNewSession() => _session.Advance(() =>
         {
             _userKnown = false;
             _lastMatchState = null;
-        }
+        });
 
         private Task<string> AccessToken() =>
             _overrideToken != null ? Task.FromResult(_overrideToken) : sessions.GetAccessToken();
@@ -63,14 +64,14 @@ namespace Owmeta.Services
             body.Contains("ERR_GET_USER_BY_SUBJECT", StringComparison.Ordinal);
 
         // Best effort: when it fails the capture goes on, and is retried once if the API says so
-        private async Task IntroduceUser(string token)
+        private async Task IntroduceUser(string token, int generation)
         {
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, "/user/session");
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                 using var response = await httpClient.SendAsync(request);
-                if (response.IsSuccessStatusCode) _userKnown = true;
+                if (response.IsSuccessStatusCode) _session.WriteIfCurrent(generation, () => _userKnown = true);
                 else Logger.Log($"Session not opened on the API: {response.StatusCode}");
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
@@ -81,11 +82,14 @@ namespace Owmeta.Services
 
         public async Task<ScreenshotProcessingResponse?> SendScreenshotToServer(string screenshotBase64)
         {
+            var (generation, (previous, userKnown)) = _session.Snapshot(() => (_lastMatchState, _userKnown));
             // Fails here, before any work, when nobody is signed in or the session is over
             var token = await AccessToken();
-            if (!_userKnown) await IntroduceUser(token);
+            // A token fetched across a sign out may belong to whoever signed in next
+            _session.Check(generation);
+            if (!userKnown) await IntroduceUser(token, generation);
 
-            return await SendScreenshotRequest(screenshotBase64, retryOnUnauthorized: _overrideToken == null);
+            return await SendScreenshotRequest(screenshotBase64, token, previous, generation, retryOnUnauthorized: _overrideToken == null);
         }
 
         private static object? SerializeMatchState(MatchState? matchState)
@@ -114,7 +118,7 @@ namespace Owmeta.Services
             };
         }
 
-        private async Task<ScreenshotProcessingResponse?> SendScreenshotRequest(string screenshotBase64, bool retryOnUnauthorized)
+        private async Task<ScreenshotProcessingResponse?> SendScreenshotRequest(string screenshotBase64, string token, MatchState? previous, int generation, bool retryOnUnauthorized)
         {
             if (screenshotBase64.Length > FramePreparer.MaximumImageBytes * 4 / 3 + 4)
                 throw new ApiException("Screenshot is too large");
@@ -129,12 +133,12 @@ namespace Owmeta.Services
                 {
                     observedState = (await recognizer.Recognize(bytes, capture)).State;
                 }
-                catch (RecognitionRejectedException) when (_lastMatchState != null)
+                catch (RecognitionRejectedException) when (previous != null)
                 {
                     // Not a readable scoreboard: the API keeps the previous state.
                     recognitionFailed = true;
                 }
-                var result = await SendRecognizedState(observedState, _lastMatchState, recognitionFailed, retryOnUnauthorized);
+                var result = await SendRecognizedState(observedState, previous, recognitionFailed, token, generation, retryOnUnauthorized);
                 result.Capture = capture;
                 capture.Write("analysis-result.json", new { matchState = SerializeMatchState(result.MatchState),
                     recognizedMatchState = SerializeMatchState(result.RecognizedMatchState),
@@ -154,13 +158,13 @@ namespace Owmeta.Services
         /// Sends the recognized state (or a failed recognition) with the previous state. The API merges
         /// them (server-owned history) and returns the analysis.
         /// </summary>
-        private async Task<ScreenshotProcessingResponse> SendRecognizedState(MatchState? state, MatchState? previous, bool recognitionFailed, bool retryOnUnauthorized)
+        private async Task<ScreenshotProcessingResponse> SendRecognizedState(MatchState? state, MatchState? previous, bool recognitionFailed,
+            string token, int generation, bool retryOnUnauthorized)
         {
             var input = new { match_state = SerializeMatchState(state), previous_match_state = SerializeMatchState(previous), recognition_failed = recognitionFailed };
             var serializedInput = JsonConvert.SerializeObject(input);
             using var content = new StringContent(serializedInput, System.Text.Encoding.UTF8, "application/json");
 
-            var token = await AccessToken();
             using var request = new HttpRequestMessage(HttpMethod.Post, "/process-match-state-authenticated") { Content = content };
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
             using var response = await httpClient.SendAsync(request);
@@ -169,7 +173,7 @@ namespace Owmeta.Services
             {
                 var jsonResponse = await response.Content.ReadAsStringAsync();
                 var result = ServerRecognitionContract.ReadResponse(jsonResponse);
-                _lastMatchState = result.MatchState;
+                _session.WriteIfCurrent(generation, () => _lastMatchState = result.MatchState);
                 Logger.Log($"Response persisted slots: blue={result.PersistedBlueTeamSlots.Count}, red={result.PersistedRedTeamSlots.Count}, recognitionFailed={result.RecognitionFailed}");
                 return result;
             }
@@ -181,13 +185,15 @@ namespace Owmeta.Services
             {
                 // Throws when the session is over, which also tells the app to ask for a new sign in
                 Logger.Log("The API refused the token - renewing it and trying once more");
-                await sessions.RenewAccessToken(token);
-                return await SendRecognizedState(state, previous, recognitionFailed, retryOnUnauthorized: false);
+                var renewed = await sessions.RenewAccessToken(token);
+                _session.Check(generation);
+                return await SendRecognizedState(state, previous, recognitionFailed, renewed, generation, retryOnUnauthorized: false);
             }
             if (retryOnUnauthorized && IsUnknownUser(errorContent))
             {
-                await IntroduceUser(token);
-                return await SendRecognizedState(state, previous, recognitionFailed, retryOnUnauthorized: false);
+                await IntroduceUser(token, generation);
+                _session.Check(generation);
+                return await SendRecognizedState(state, previous, recognitionFailed, token, generation, retryOnUnauthorized: false);
             }
 
             throw new ApiException($"API request failed: {response.StatusCode}");
@@ -200,6 +206,57 @@ namespace Owmeta.Services
             httpClient.Dispose();
             recognizer.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Which sign in the HUD works for. A capture notes it when it starts, so an answer that arrives
+    /// after a sign out, or after a sign in as someone else, is dropped instead of crossing accounts.
+    /// </summary>
+    public sealed class SessionGeneration
+    {
+        private readonly object sync = new();
+        private int value;
+
+        /// <summary>Starts the next generation, with the reset of its state in the same step.</summary>
+        public void Advance(Action reset)
+        {
+            lock (sync)
+            {
+                value++;
+                reset();
+            }
+        }
+
+        /// <summary>The current generation together with state read in the same step.</summary>
+        public (int Generation, T State) Snapshot<T>(Func<T> read)
+        {
+            lock (sync) return (value, read());
+        }
+
+        /// <summary>Throws SessionChangedException when the generation is no longer the current one.</summary>
+        public void Check(int generation)
+        {
+            lock (sync)
+            {
+                if (value != generation) throw new SessionChangedException();
+            }
+        }
+
+        /// <summary>Writes only for the current generation, checked in the same step as the write.</summary>
+        public void WriteIfCurrent(int generation, Action write)
+        {
+            lock (sync)
+            {
+                if (value != generation) throw new SessionChangedException();
+                write();
+            }
+        }
+    }
+
+    /// <summary>The user signed out or signed in again while a capture was on its way.</summary>
+    public class SessionChangedException : Exception
+    {
+        public SessionChangedException() : base("The session changed during the capture") { }
     }
 
     public class ApiException : Exception
