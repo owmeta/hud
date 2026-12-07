@@ -1,59 +1,155 @@
-﻿using Newtonsoft.Json;
 using Owmeta.Authentication;
+using Owmeta.Services;
 using System.Diagnostics;
-using System.IO;
+using System.Net.Http;
+using System.Text;
 using System.Windows;
+using System.Windows.Media;
+using System.Windows.Navigation;
 
 namespace Owmeta
 {
+    /// <summary>
+    /// Sign in, with the ways back in when it does not work: a forgotten password, an email that was
+    /// never verified, no account yet. The password is only ever sent to the login server.
+    /// </summary>
     public partial class LoginWindow : Window
     {
-        private readonly KeycloakAuth? keycloakAuth;
+        private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
 
-        public LoginWindow(KeycloakAuth keycloakAuth)
+        private readonly KeycloakAuth auth;
+        private readonly string apiBaseUrl;
+        private bool busy;
+        // The address the last sign in was tried with, for the verification email
+        private string attemptedEmail = "";
+
+        /// <summary>Raised once, with the tokens of a successful sign in. The window then closes.</summary>
+        public event Action<KeycloakConnectOutput>? SignedIn;
+
+        /// <param name="notice">Why the window is here, when it is not the first sign in.</param>
+        public LoginWindow(KeycloakAuth auth, string apiBaseUrl, string? notice = null)
         {
             InitializeComponent();
-            this.keycloakAuth = keycloakAuth;
+            this.auth = auth;
+            this.apiBaseUrl = apiBaseUrl.TrimEnd('/');
+
+            if (!string.IsNullOrEmpty(notice)) txtNotice.Text = notice;
+            txtEmail.Text = AppSettings.Instance.LastEmail ?? "";
+            Loaded += (_, _) =>
+            {
+                if (txtEmail.Text.Length == 0) txtEmail.Focus();
+                else txtPassword.Focus();
+            };
         }
 
-        private async void btnLogin_Click(object sender, RoutedEventArgs e)
+        private string Password => chkShowPassword.IsChecked == true ? txtPasswordUnmasked.Text : txtPassword.Password;
+
+        private async void SignIn_Click(object sender, RoutedEventArgs e)
         {
-            if (keycloakAuth == null) return;
+            if (busy) return;
 
-            string username = txtUsername.Text;
-            string password = chkShowPassword.IsChecked == true ?
-                            txtPasswordUnmasked.Text :
-                            txtPassword.Password;
+            var email = txtEmail.Text.Trim();
+            var password = Password;
+            if (email.Length == 0 || password.Length == 0)
+            {
+                ShowStatus("Enter your email and your password.", error: true);
+                return;
+            }
 
+            SetBusy(true);
+            btnResend.Visibility = Visibility.Collapsed;
+            attemptedEmail = email;
             try
             {
-                var tokenResponse = await keycloakAuth.Authenticate(username, password);
-                var tokenPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "owmeta_oauth_token.json");
-                File.WriteAllText(tokenPath, JsonConvert.SerializeObject(tokenResponse));
-
-                DialogResult = true;
+                var tokens = await auth.Authenticate(email, password);
+                AppSettings.Instance.LastEmail = email;
+                AppSettings.Instance.Save();
+                ClearPassword();
+                SignedIn?.Invoke(tokens);
                 Close();
             }
-            catch (Exception ex)
+            catch (AuthException ex)
             {
-                MessageBox.Show(
-                    $"Login failed: {ex.Message}\n\nPlease make sure you're using the correct credentials for your OWMETA account.",
-                    "Error",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error
-                );
+                Logger.Log($"Sign in failed: {ex.Failure}");
+                switch (ex.Failure)
+                {
+                    case AuthFailure.NotVerified:
+                        ShowStatus("Your email is not verified yet. Open the link in the email we sent you, then sign in. You can ask for a new email below.", error: true);
+                        btnResend.Visibility = Visibility.Visible;
+                        break;
+                    case AuthFailure.WrongCredentials:
+                        ShowStatus(ex.Message, error: true);
+                        ClearPassword();
+                        break;
+                    case AuthFailure.Unreachable:
+                        ShowStatus("The login server could not be reached. Check your connection and try again.", error: true);
+                        break;
+                    default:
+                        ShowStatus("Signing in did not work this time. Try again in a moment.", error: true);
+                        break;
+                }
+            }
+            finally
+            {
+                SetBusy(false);
             }
         }
 
-        private void btnSignUp_Click(object sender, RoutedEventArgs e)
+        private async void Resend_Click(object sender, RoutedEventArgs e)
         {
-            Process.Start(new ProcessStartInfo("https://owmeta.io/signup")
+            if (busy || attemptedEmail.Length == 0) return;
+
+            SetBusy(true);
+            try
             {
-                UseShellExecute = true
-            });
+                var body = Newtonsoft.Json.JsonConvert.SerializeObject(new { email = attemptedEmail });
+                using var content = new StringContent(body, Encoding.UTF8, "application/json");
+                using var response = await Http.PostAsync($"{apiBaseUrl}/user/resend-email", content);
+                if (!response.IsSuccessStatusCode)
+                {
+                    Logger.Log($"Verification email not sent: {response.StatusCode}");
+                    ShowStatus("The email could not be sent. Try again in a moment.", error: true);
+                    return;
+                }
+                btnResend.Visibility = Visibility.Collapsed;
+                ShowStatus($"Sent to {attemptedEmail}. Open the link in the email, then sign in here. It can take a minute, and it may be in your spam folder.", error: false);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            {
+                Logger.Log($"Verification email not sent: {ex.Message}");
+                ShowStatus("The server could not be reached. Check your connection and try again.", error: true);
+            }
+            finally
+            {
+                SetBusy(false);
+            }
         }
 
-        private void chkShowPassword_CheckedChanged(object sender, RoutedEventArgs e)
+        private void SetBusy(bool value)
+        {
+            busy = value;
+            btnSignIn.IsEnabled = !value;
+            btnResend.IsEnabled = !value;
+            btnSignIn.Content = value ? "One moment…" : "Sign in";
+        }
+
+        private void ShowStatus(string message, bool error)
+        {
+            txtStatus.Text = message;
+            txtStatus.Foreground = (Brush)FindResource(error ? "Bad" : "Good");
+            txtStatus.Visibility = Visibility.Visible;
+        }
+
+        // A wrong password does not stay in the box, least of all in clear text
+        private void ClearPassword()
+        {
+            txtPassword.Clear();
+            txtPasswordUnmasked.Clear();
+            if (chkShowPassword.IsChecked == true) txtPasswordUnmasked.Focus();
+            else txtPassword.Focus();
+        }
+
+        private void ShowPassword_Changed(object sender, RoutedEventArgs e)
         {
             if (chkShowPassword.IsChecked == true)
             {
@@ -61,13 +157,34 @@ namespace Owmeta
                 txtPassword.Visibility = Visibility.Collapsed;
                 txtPasswordUnmasked.Visibility = Visibility.Visible;
                 txtPasswordUnmasked.Focus();
+                txtPasswordUnmasked.CaretIndex = txtPasswordUnmasked.Text.Length;
             }
             else
             {
                 txtPassword.Password = txtPasswordUnmasked.Text;
+                txtPasswordUnmasked.Clear();
                 txtPasswordUnmasked.Visibility = Visibility.Collapsed;
                 txtPassword.Visibility = Visibility.Visible;
                 txtPassword.Focus();
+            }
+        }
+
+        private void Link_RequestNavigate(object sender, RequestNavigateEventArgs e)
+        {
+            OpenInBrowser(e.Uri.AbsoluteUri);
+            e.Handled = true;
+        }
+
+        /// <summary>Opens a page of the website in the user's own browser.</summary>
+        public static void OpenInBrowser(string url)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"Could not open {url}: {ex.Message}");
             }
         }
     }

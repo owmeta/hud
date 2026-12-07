@@ -111,16 +111,17 @@ OWMETA HUD is a lightweight, non-intrusive heads-up display application that pro
   - Check that no UI elements are blocking the scoreboard
 
 ### Authentication Issues
-- Verify your OWMETA credentials
-- Check your internet connection
-- Try logging out and back in
-- Clear cache by deleting `owmeta_oauth_token.json`
+- Forgot your password: use the "Forgot password?" link in the sign in window, or go to [owmeta.io/forgot](https://owmeta.io/forgot)
+- "Email not verified": open the link in the verification email, or use "Send the verification email again" in the sign in window
+- No account yet: create one at [owmeta.io/signup](https://owmeta.io/signup)
+- The HUD stays signed in between runs and through network trouble. Use Logout in the tray menu to sign out, and "Sign in…" there to open the sign in window again after closing it
+- The session is stored encrypted for your Windows user in `%APPDATA%\OWMetaHUD\session.bin`. Deleting that file while the HUD is closed signs it out
 
 ### Recommendation Issues
 - Ensure you're logged in on both the HUD and website
 - Check your meta customizations on owmeta.io/meta
 - Try refreshing your meta settings page
-- Log out and back in to sync your preferences
+- Sign out with Logout in the tray menu and sign in again to sync your preferences
 
 ## Privacy & Security
 

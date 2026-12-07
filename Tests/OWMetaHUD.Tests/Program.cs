@@ -43,9 +43,16 @@ if (args.Length == 1 && args[0] == "--placement")
     return 0;
 }
 
+if (args.Length == 1 && args[0] == "--account")
+{
+    AccountTests.Run();
+    return 0;
+}
+
 RecognitionTests.Run();
 ServerHistoryTests.Run();
 OverlayPlacementTests.Run();
+AccountTests.Run();
 var content = new OverlayContentState { GameAvailable = true };
 content.Toggle(1);
 if (!content.ShowSwap) throw new Exception("F2 did not show");

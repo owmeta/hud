@@ -1,4 +1,4 @@
-using System.IO;
+﻿using System.IO;
 using System.Text.Json;
 
 namespace Owmeta.Services
@@ -20,6 +20,12 @@ namespace Owmeta.Services
 
         // Delay before capturing screenshot (ms) - allows scoreboard to render
         public int ScreenshotDelayMs { get; set; } = 150;
+
+        // The email of the last sign in, so the next one only asks for the password. Never the password.
+        public string? LastEmail { get; set; }
+
+        // The getting started notice is shown once, not at every sign in
+        public bool WelcomeShown { get; set; }
 
         private static readonly string SettingsPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),

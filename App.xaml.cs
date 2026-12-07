@@ -23,9 +23,12 @@ namespace Owmeta
         private ApiService? _apiService;
         private KeycloakAuth? _keycloakAuth;
         private ScreenshotMonitoringService? _monitoringService;
+        private SessionManager? _sessions;
+        private LoginWindow? _loginWindow;
+        private System.Windows.Controls.MenuItem? _accountMenuItem;
+        private bool _monitoringStarted;
         private Mutex? _mutex;
         private bool _mutexOwned;
-        private bool _isShowingLogin;
         private const string MutexName = "Global\\OWMETA_HUD_INSTANCE";
         private static string ApiBaseUrl = "https://api.owmeta.io";
 
@@ -67,7 +70,7 @@ namespace Owmeta
 #endif
             try
             {
-                InitializeServices();
+                if (!InitializeServices()) return;
                 InitializeTrayIcon();
                 InitializeApplication();
             }
@@ -82,15 +85,14 @@ namespace Owmeta
             }
         }
 
-        private void InitializeServices()
+        private bool InitializeServices()
         {
             try
             {
                 _keycloakAuth = new KeycloakAuth();
-                _apiService = new ApiService(ApiBaseUrl, _keycloakAuth);
-
-                // Subscribe to session expiry to show login prompt
-                _apiService.SessionExpired += OnSessionExpired;
+                _sessions = new SessionManager(_keycloakAuth, new SessionStore());
+                _apiService = new ApiService(ApiBaseUrl, _sessions);
+                _sessions.SessionExpired += OnSessionExpired;
 
                 IconUtils.Initialize();
                 _overlayWindow = new OverlayWindow(DEV_MODE);
@@ -115,12 +117,14 @@ namespace Owmeta
                 {
                     _overlayWindow?.OnAnalysisError(message);
                 };
+                return true;
             }
             catch (Exception ex)
             {
                 Logger.Log($"Failed to initialize services: {ex.Message}");
                 MessageBox.Show("Failed to initialize application. Please check the logs for details.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
                 ExitApplication();
+                return false;
             }
         }
 
@@ -150,7 +154,9 @@ namespace Owmeta
                 }
                 _notifyIcon.ContextMenu.Items.Add(CreateMenuItem("Settings", () => ShowSettingsWindow()));
                 _notifyIcon.ContextMenu.Items.Add(new System.Windows.Controls.Separator());
-                _notifyIcon.ContextMenu.Items.Add(CreateMenuItem("Logout", () => Logout()));
+                _accountMenuItem = CreateMenuItem("Logout", () => OnAccountMenuItem());
+                _notifyIcon.ContextMenu.Items.Add(_accountMenuItem);
+                RefreshAccountMenuItem();
                 _notifyIcon.ContextMenu.Items.Add(CreateMenuItem("Exit", () => ExitApplication()));
             }
             catch (Exception ex)
@@ -167,29 +173,40 @@ namespace Owmeta
             return menuItem;
         }
 
-        private async void InitializeApplication()
+        private void InitializeApplication()
         {
-            Logger.Log("[DEV] InitializeApplication - checking tokens...");
-            if (await _apiService!.LoadAndValidateTokens())
+            if (_apiService!.SignedIn || _sessions!.Restore())
             {
-                Logger.Log("[DEV] Tokens valid - starting services");
+                if (!AppSettings.Instance.WelcomeShown)
+                {
+                    AppSettings.Instance.WelcomeShown = true;
+                    AppSettings.Instance.Save();
+                }
                 StartServices();
             }
             else
             {
-                Logger.Log("[DEV] Tokens invalid - showing login");
+                UpdateTrayTooltip(NotSignedInTooltip);
                 ShowLoginWindow();
             }
+            RefreshAccountMenuItem();
         }
+
+        private const string NotSignedInTooltip = "OWMETA HUD · Not signed in";
 
         private void StartServices()
         {
             try
             {
-                _monitoringService?.StartMonitoring();
+                // Monitoring outlives sign out, so a later sign in in the same run reuses it
+                if (!_monitoringStarted)
+                {
+                    _monitoringService?.StartMonitoring();
+                    _monitoringStarted = true;
+                }
+                UpdateTrayTooltip("OWMETA HUD · Monitoring");
                 if (!DEV_MODE)
                 {
-                    UpdateTrayTooltip("OWMETA HUD - Monitoring");
                     ShowNotification("OWMETA HUD", "Press F2 or use the tray icon to toggle the hud visibility.");
                 }
             }
@@ -199,40 +216,41 @@ namespace Owmeta
             }
         }
 
-        private void ShowLoginWindow()
+        private void ShowLoginWindow(string? notice = null, bool activate = true)
         {
-            if (_isShowingLogin) return;
-            _isShowingLogin = true;
-
-            var loginWindow = new LoginWindow(_keycloakAuth!);
-            if (loginWindow.ShowDialog() == true)
+            if (_loginWindow != null)
             {
-                _ = Task.Run(async () =>
-                {
-                    if (await _apiService!.LoadAndValidateTokens())
-                    {
-                        Dispatcher.Invoke(() =>
-                        {
-                            _isShowingLogin = false;
-                            ShowWelcomeMessage();
-                            StartServices();
-                        });
-                    }
-                    else
-                    {
-                        Dispatcher.Invoke(() =>
-                        {
-                            _isShowingLogin = false;
-                            MessageBox.Show("Login failed. Please try again.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                            ShowLoginWindow();
-                        });
-                    }
-                });
+                if (activate) _loginWindow.Activate();
+                return;
             }
-            else
+
+            var window = new LoginWindow(_keycloakAuth!, ApiBaseUrl, notice) { ShowActivated = activate };
+            window.SignedIn += OnSignedIn;
+            window.Closed += (_, _) =>
             {
-                _isShowingLogin = false;
-                ExitApplication();
+                window.SignedIn -= OnSignedIn;
+                if (_loginWindow == window) _loginWindow = null;
+                RefreshAccountMenuItem();
+            };
+            _loginWindow = window;
+            window.Show();
+            RefreshAccountMenuItem();
+        }
+
+        // The login window closes itself right after raising SignedIn
+        private void OnSignedIn(KeycloakConnectOutput tokens)
+        {
+            _sessions!.SignIn(tokens);
+            _apiService!.ResetForNewSession();
+            RefreshAccountMenuItem();
+            StartServices();
+
+            if (!AppSettings.Instance.WelcomeShown)
+            {
+                AppSettings.Instance.WelcomeShown = true;
+                AppSettings.Instance.Save();
+                // After the login window has closed, so the notice is not stacked on top of it
+                Dispatcher.BeginInvoke(ShowWelcomeMessage);
             }
         }
 
@@ -293,42 +311,77 @@ namespace Owmeta
             }
         }
 
-        private async void Logout()
+        private void OnAccountMenuItem()
+        {
+            if (_apiService == null || OverrideToken != null) return;
+            if (_apiService.SignedIn) Logout();
+            else ShowLoginWindow();
+        }
+
+        // The override token is not a session: there is nothing to sign in to or out of
+        private void RefreshAccountMenuItem()
+        {
+            if (_accountMenuItem == null) return;
+            if (OverrideToken != null)
+            {
+                _accountMenuItem.Visibility = Visibility.Collapsed;
+                return;
+            }
+            _accountMenuItem.Header = _apiService?.SignedIn == true ? "Logout" : "Sign in…";
+        }
+
+        private void Logout()
         {
             try
             {
-                await _apiService!.Logout();
-                _monitoringService?.Dispose();
-                UpdateTrayTooltip("OWMETA HUD - Not logged in");
-                ShowNotification("OWMETA HUD", "Logged out successfully.");
+                _ = _sessions!.SignOut();
+                _apiService!.ResetForNewSession();
+                UpdateTrayTooltip(NotSignedInTooltip);
+                ShowNotification("OWMETA HUD", "Signed out.");
+                RefreshAccountMenuItem();
                 ShowLoginWindow();
             }
             catch (Exception ex)
             {
-                Logger.Log($"Error during logout: {ex.Message}");
+                Logger.Log($"Error during sign out: {ex.Message}");
             }
         }
 
         private void OnSessionExpired(object? sender, EventArgs e)
         {
-            Logger.Log("Session expired - prompting for re-login");
-            Dispatcher.Invoke(() =>
+            Logger.Log("Session ended by the login server, asking for a new sign in");
+            Dispatcher.BeginInvoke(() =>
             {
-                UpdateTrayTooltip("OWMETA HUD - Session expired");
-                ShowNotification("OWMETA HUD", "Your session has expired. Please login again.");
-                ShowLoginWindow();
+                UpdateTrayTooltip(NotSignedInTooltip);
+                ShowNotification("OWMETA HUD", "Your session ended. Sign in again from the tray icon.");
+                RefreshAccountMenuItem();
+                // Not activated: a running game keeps the focus
+                ShowLoginWindow("Your session ended. Sign in again.", activate: false);
             });
         }
 
         private void ExitApplication()
         {
             _monitoringService?.Dispose();
-            if (_apiService != null)
-            {
-                _apiService.SessionExpired -= OnSessionExpired;
-                _apiService.Dispose();
-            }
+            CloseSessionObjects();
             Current.Shutdown();
+        }
+
+        private void CloseSessionObjects()
+        {
+            if (_sessions != null)
+            {
+                _sessions.SessionExpired -= OnSessionExpired;
+                _sessions.Dispose();
+            }
+            _apiService?.Dispose();
+            if (_loginWindow != null)
+            {
+                var window = _loginWindow;
+                _loginWindow = null;
+                window.SignedIn -= OnSignedIn;
+                window.Close();
+            }
         }
 
         private void UpdateTrayTooltip(string message)
@@ -347,7 +400,7 @@ namespace Owmeta
         protected override void OnExit(ExitEventArgs e)
         {
             _notifyIcon?.Dispose();
-            _apiService?.Dispose();
+            CloseSessionObjects();
             if (_mutexOwned)
             {
                 _mutex?.ReleaseMutex();
